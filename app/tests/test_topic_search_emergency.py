@@ -29,7 +29,7 @@ TOPICS = [json.loads(p.read_text(encoding='utf-8')) for p in sorted((ROOT / 'con
 QSTOP = re.search(r"const QSTOP = new Set\('([^']*)'\.split", (ROOT / 'web' / 'app.js').read_text(encoding='utf-8')).group(1).split(' ')
 
 # upstream/main when these numbers were measured. Re-measure BASE_FIRST on a new main and record the new one.
-BASELINE = '4b5750b + the carbon monoxide hint'   # '1d847d0 + #44' before; the hint moved the tent row to the CO choice
+BASELINE = '245e7f4 + #308'   # '4b5750b + the carbon monoxide hint' before; "passed out" now opens first aid first
 # 9542e80 before that; #44's burn hints moved the two burn rows to the burn choice
 
 # ----------------------------------------------------------------------------------------------------------
@@ -179,7 +179,7 @@ BASE_FIRST.update({   # measured on f41b6ce
     'unconscious after the house fire': ['hurt', 'breathing'],
     'not breathing after the earthquake': ['hurt', 'breathing'],
     'heart stopped while shoveling snow': ['hurt', 'breathing'],
-    'passed out from the generator fumes': ['shelter', 'co'],
+    'passed out from the generator fumes': ['hurt', 'breathing'],   # was shelter:co before #308; CO stays second
     'heavy bleeding after the earthquake': ['hurt', 'shock'],
     'deep cut from broken glass in the flood water': ['water', 'unsafe'],
     "bleeding won't stop after a chainsaw accident": ['disaster', 'earthquake-after'],
@@ -215,7 +215,6 @@ BASE_FIRST.update({   # measured on f41b6ce
 
 # The mixed searches main gets wrong today, and their score. They may only improve.
 KNOWN_GAPS.update({
-    'passed out from the generator fumes': 0.0,
     'heavy bleeding after the earthquake': 0.5,
     'deep cut from broken glass in the flood water': 0.0,
     "bleeding won't stop after a chainsaw accident": 0.0,
