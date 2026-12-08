@@ -9,13 +9,18 @@ renamed when whole, so an unpack that stops (a crash, power) carries on where it
 An upgrade first moves the old library aside to LastbookData.old-<date>; when the app restarts it opens the new one, and only if
 that fails to open is the old one put back (apply_pending, called by app/main.py before the engine starts).
 """
+import io
 import json
 import os
 import re
 import shutil
 import stat
+import sys
 import time
+import uuid
 import zipfile
+from bisect import bisect_right
+from itertools import accumulate
 from pathlib import Path, PurePosixPath
 
 DATA_NAME = 'LastbookData'
@@ -24,6 +29,8 @@ SLACK = 1.02            # installed_bytes is measured; a zip's members may add a
 SPACE_MARGIN = 2 * 10 ** 9
 PENDING = 'pending.json'
 COPY = 4 * 1024 * 1024
+RENAME_WAITS = (0.25, 0.5, 1, 2)     # seconds between tries of a rename Windows refuses for a file in use
+SWITCH_ATTEMPTS = 3     # starts that try a refused switch before it is dropped
 
 
 class Refused(Exception):
@@ -103,15 +110,64 @@ def _member_parts(info, top_optional=False):
 MAP_FIXED = {'map-set.json', 'derived/geo/national-status.json', 'derived/geo/socal-cells.json', 'library-data/geography/resources/atlas.sqlite'}
 MAP_DIRS = {'', 'derived', 'derived/geo', 'library-data', 'library-data/geography', 'library-data/geography/resources'}
 MAP_SQLITE = re.compile(r'derived/geo/[A-Za-z0-9._-]+\.sqlite')
+REGISTRY = Path('derived') / 'geo' / 'maps.json'     # the library's map registry: {active, maps: {name: {label}}}
 SQLITE_SIDES = ('-wal', '-shm', '-journal')     # SQLite's own files beside a database: they move with it, or the new one could be damaged
 
 
 def map_member(rel, is_dir=False):
-    """Is this path (under LastbookData) one a state map zip may hold? docs/SETUP-API.md, State maps."""
-    rel = rel.strip('/')
+    """Is this relative path one a state map may hold? docs/SETUP-API.md, State maps."""
     if is_dir:
         return rel in MAP_DIRS
     return rel in MAP_FIXED or bool(MAP_SQLITE.fullmatch(rel))
+
+
+class SplitZip(io.RawIOBase):
+    """A seekable ZIP spread across verified objects, without assembling a second copy on disk."""
+
+    def __init__(self, paths, sizes):
+        self.paths = paths
+        self.ends = list(accumulate(sizes, initial=0))
+        self.position = 0
+        self.index = -1
+        self.part = None
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.position
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        base = {os.SEEK_SET: 0, os.SEEK_CUR: self.position, os.SEEK_END: self.ends[-1]}[whence]
+        if base + offset < 0:
+            raise OSError('Negative ZIP offset')
+        self.position = base + offset
+        return self.position
+
+    def readinto(self, buffer):
+        if self.position >= self.ends[-1] or not buffer:
+            return 0
+        index = bisect_right(self.ends, self.position) - 1
+        if index != self.index:
+            if self.part is not None:
+                self.part.close()
+            self.part = open(self.paths[index], 'rb', buffering=0)
+            self.index = index
+        self.part.seek(self.position - self.ends[index])
+        size = min(len(buffer), self.ends[index + 1] - self.position)
+        count = self.part.readinto(memoryview(buffer)[:size])
+        if not count:
+            raise OSError('An archive part ended early')
+        self.position += count
+        return count
+
+    def close(self):
+        if self.part is not None:
+            self.part.close()
+        super().close()
 
 
 def check_zip(path, installed_bytes=None, allowed=None):
@@ -245,6 +301,16 @@ def read_pack_manifest(path):
     return rows
 
 
+def read_library_manifest(lib):
+    """The rows of an installed library's own pack-manifest.tsv, read as read_pack_manifest reads it. Copy and repair
+    use it. A list that does not name the library catalog raises ValueError as well: a folder is a library only with its
+    catalog, so such a list lost rows, and the files it leaves out would be neither copied nor checked."""
+    rows = read_pack_manifest(Path(lib) / 'pack-manifest.tsv')
+    if not any(rel == CATALOG.as_posix() for rel, _, _ in rows):
+        raise ValueError(f'{Path(lib) / "pack-manifest.tsv"} does not list {CATALOG.as_posix()}')
+    return rows
+
+
 def compare_pack_manifests(installed, new):
     """What an upgrade from one pack to another would need, from their manifests alone. Read-only: it looks at no file on
     disk and downloads nothing. Nothing in setup calls it yet (issue #144).
@@ -283,6 +349,60 @@ def compare_pack_manifests(installed, new):
     return out
 
 
+KEPT_KINDS = ('map', 'model', 'addresses', 'other')
+
+
+def plan_update(lib, new):
+    """What updating the installed library at lib to a release would do, without doing any of it (issue #144). new is the
+    release's rows, as read_pack_manifest returns them; the installed list is lib's own pack-manifest.tsv. Read-only: it
+    reads the two lists and the names and sizes of the library's files, and opens, downloads, writes and deletes nothing.
+    Nothing in setup calls it yet.
+
+    The pack's own files are compared as compare_pack_manifests does, and its keys are all here. What is not the pack's is
+    never counted as removed or changed, and is listed apart in kept, as it would stay:
+      - map: a map installed on its own (map-set.json), whose files replace the pack's map files. While it is there, map
+        files on either list are left out of the comparison, as repair checks them against map-set.json instead.
+      - model: the local AI, in models/.
+      - addresses: address indexes, in derived/geo/addresses/.
+      - other: any other file neither list names, such as the app's own state and logs, or files the person added.
+    kept maps each kind to [(path, bytes)], sorted; kept_bytes to their total. map is the installed map's name, or None."""
+    lib = Path(lib)
+    installed = read_pack_manifest(lib / 'pack-manifest.tsv')
+    own_map = has_separate_map(lib, pack_lists_map=any(rel == 'map-set.json' for rel, _, _ in installed))
+    map_paths = set(map_files(lib)) if own_map else set()
+
+    def pack_side(rows):
+        return [r for r in rows if not (own_map and map_member(r[0]))]
+    out = compare_pack_manifests(pack_side(installed), pack_side(new))
+    listed = {r[0] for r in installed} | {r[0] for r in new} | {'pack-manifest.tsv'}   # the list itself comes with the release
+    kept = {k: [] for k in KEPT_KINDS}
+    for root, dirs, files in os.walk(lib):       # links to folders are not followed
+        dirs.sort()
+        for name in files:
+            p = Path(root) / name
+            rel = p.relative_to(lib).as_posix()
+            if own_map and rel in map_paths:
+                kind = 'map'
+            elif rel in listed:
+                continue                          # the pack's own: in the comparison above
+            elif rel.startswith('models/'):
+                kind = 'model'
+            elif rel.startswith('derived/geo/addresses/'):
+                kind = 'addresses'
+            else:
+                kind = 'other'
+            try:
+                kept[kind].append((rel, p.lstat().st_size))
+            except OSError:
+                continue
+    for k in kept:
+        kept[k].sort()
+    out['kept'] = kept
+    out['kept_bytes'] = {k: sum(n for _, n in v) for k, v in kept.items()}
+    out['map'] = map_name(lib) if own_map else None
+    return out
+
+
 # -------------------------------------------------------------------------------------------------------- switching --
 def _write_json(path, d):
     path = Path(path)
@@ -300,7 +420,25 @@ def old_name(target):
     return p
 
 
-def stage_switch(pend, new_lib, target, model_file=None, kind=None, model_sha256=None):
+def say(*parts):
+    """Print a diagnostic line that the console cannot refuse.
+
+    Setup's own messages are written for the person and use typographic punctuation, so a Refused carries characters
+    such as \u2019. Running from source, sys.stdout is the console's own encoding: a non-UTF-8 locale (LC_ALL=C) or a
+    legacy Windows code page cannot take those characters, and print() then raises UnicodeEncodeError in the middle of
+    handling the Refused. The line is only a diagnostic, but the raise escapes before the error is recorded, so the
+    person loses the error the line was reporting. The packaged app's log already replaces what it cannot write
+    (RotatingLog in app/main.py); a plain console gets the same treatment here.
+    """
+    line = ' '.join(str(p) for p in parts)
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, 'encoding', None) or 'ascii'
+        print(line.encode(enc, 'replace').decode(enc, 'replace'), flush=True)
+
+
+def stage_switch(pend, new_lib, target, model_file=None, kind=None, model_sha256=None, map_source_files=None):
     """Writes what the switch will do to `pend`, a file in the app's own settings folder (never the work folder), for
     apply_pending. Nothing is renamed yet."""
     d = {'new': str(new_lib), 'target': str(target), 'model_file': model_file, 'written': time.time()}
@@ -308,6 +446,8 @@ def stage_switch(pend, new_lib, target, model_file=None, kind=None, model_sha256
         d['kind'] = kind
     if model_sha256:
         d['model_sha256'] = model_sha256     # the digest setup matched, for llm_local.mark_checked after the switch
+    if map_source_files:
+        d['map_source_files'] = map_source_files
     Path(pend).parent.mkdir(parents=True, exist_ok=True)
     _write_json(pend, d)
     return d
@@ -336,36 +476,38 @@ def carry_over(old, new, moved=None):
                 os.replace(source, dest)
                 moved.append(dest)
     state = old / 'derived' / 'llm' / 'state.json'
-    if state.is_file() and not (new / 'derived' / 'llm' / 'state.json').exists():
+    if state.is_file():      # copied, not moved: copied again over one a refused switch left, as the person may have changed it since
         (new / 'derived' / 'llm').mkdir(parents=True, exist_ok=True)
         shutil.copy2(state, new / 'derived' / 'llm' / 'state.json')
     return moved
 
 
-def switch(new_lib, target):
-    """The renames. Returns the old library's new name, or None when there was none. Raises Refused, leaving things as they were."""
+def switch(new_lib, target, old=None, *, repair=False):
+    """The renames. `old`: the name to move the old library to, when the caller has already recorded it.
+    Returns the old library's new name, or None when there was none. Raises Refused, leaving things as they were."""
     new_lib, target = Path(new_lib), Path(target)
     if not is_library(new_lib):
         raise Refused('activate', 'The new library is not complete.')
-    old = None
     carried = []
-    if target.exists():
-        old = old_name(target)
-        if is_library(target):
+    if not target.exists():
+        old = None
+    else:
+        old = Path(old) if old else old_name(target)
+        if repair or is_library(target):   # Repair was staged for the installed library even if its catalog is missing.
             try:
                 carry_over(target, new_lib, carried)
             except OSError as e:
                 _refuse_carried_back(carried, new_lib, target, f'Lastbook could not move your files into the new library ({type(e).__name__}). Close anything using them, then try again.')
         try:
-            os.replace(target, old)
+            _rename(target, old)
         except OSError as e:
             _refuse_carried_back(carried, new_lib, target, f'Lastbook could not move the old library aside ({type(e).__name__}). Close anything using it, then try again.')
     try:
-        os.replace(new_lib, target)
+        _rename(new_lib, target)
     except OSError as e:
         if old:
             try:
-                os.replace(old, target)
+                _rename(old, target)
             except OSError:
                 still = [str(moved) for moved in carried if moved.is_file()]
                 raise Refused('activate', f'Lastbook could not put the new library in place ({type(e).__name__}), nor the old one back. '
@@ -391,6 +533,17 @@ def _refuse_carried_back(carried, new_lib, target, message):
     raise Refused('activate', message)
 
 
+def _rename(src, dst):
+    """os.replace, tried again for a few seconds while Windows refuses it for a file in use: the app that just closed may
+    not have let go of its files yet."""
+    for wait in RENAME_WAITS:
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            time.sleep(wait)
+    return os.replace(src, dst)
+
+
 # ----------------------------------------------------------------------------------------------------------- state maps --
 def map_set(lib):
     """The map set's map-set.json ({name, files: {path: bytes}}), or None."""
@@ -401,8 +554,8 @@ def map_set(lib):
         return None
 
 
-def map_name(lib):
-    """'base', 'us' or a state code: from map-set.json, else the pack's own pack.json, else 'base'."""
+def _legacy_map_name(lib):
+    """'base', 'us' or a state code: from the root map-set.json, else the pack's own pack.json, else 'base'."""
     d = map_set(lib)
     if d and d.get('name'):
         return str(d['name'])
@@ -410,6 +563,269 @@ def map_name(lib):
         return str(json.loads((Path(lib) / 'pack.json').read_text(encoding='utf-8')).get('map') or 'base')
     except (OSError, ValueError, AttributeError):
         return 'base'
+
+
+def _own_map(lib, name):
+    """The pack's own (flat) map as a registry entry. A pack whose map is 'base' still holds the US map
+    (derived/geo/national.sqlite), so it stays on the list beside maps added later; an empty library has none."""
+    if name == 'base' and not (Path(lib) / 'derived' / 'geo' / 'national.sqlite').exists():
+        return {}
+    return {name: {'label': 'United States' if name == 'base' else name, 'flat': True}}
+
+
+def _registry(lib):
+    """The map registry (derived/geo/maps.json): {active, maps: {name: {label}}}, or None for a library that predates it."""
+    try:
+        d = json.loads((Path(lib) / REGISTRY).read_text(encoding='utf-8'))
+        if not isinstance(d, dict) or not isinstance(d.get('maps'), dict):
+            return None
+        if any(not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}', name) or not isinstance(entry, dict)
+               for name, entry in d['maps'].items()):
+            return None
+        if any('source_files' in entry and (not isinstance(entry['source_files'], dict)
+               or any(not isinstance(file, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}', file)
+                      or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                      for file, digest in entry['source_files'].items())) for entry in d['maps'].values()):
+            return None
+        if d.get('active') not in (None, 'base') and d.get('active') not in d['maps']:
+            return None
+        if 'base' not in d['maps'] and _legacy_map_name(lib) == 'base':
+            d['maps'] = {**_own_map(lib, 'base'), **d['maps']}   # a list written before the pack's own US map was on it
+        return d
+    except (OSError, ValueError):
+        return None
+
+
+def _save_registry(lib, reg):
+    p = Path(lib) / REGISTRY
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _write_json(p, reg)
+
+
+def _registry_for_write(lib):
+    """A missing registry is legacy; an unreadable one must not be replaced with a partial list."""
+    reg = _registry(lib)
+    if reg is None and (Path(lib) / REGISTRY).exists():
+        raise Refused('map', 'The installed-map list is damaged. Restore derived/geo/maps.json before changing maps.')
+    return reg
+
+
+def active_map(lib):
+    """The map the library shows: the registry's active map, else the legacy flat map's name."""
+    reg = _registry(lib)
+    if reg and reg.get('active'):
+        return str(reg['active'])
+    return _legacy_map_name(lib)
+
+
+def map_name(lib):
+    """The active map's name, registry-aware. Kept as the old name for callers that already use it."""
+    return active_map(lib)
+
+
+def map_unit(lib, name=None):
+    """A map's folder: the library root for a legacy flat library, or derived/geo/maps/<name> once namespaced."""
+    lib = Path(lib)
+    reg = _registry(lib)
+    if reg is None:
+        return lib
+    selected = name or active_map(lib)
+    if selected == 'base':
+        return lib
+    if reg['maps'].get(selected, {}).get('flat'):
+        return lib
+    return lib / 'derived' / 'geo' / 'maps' / selected
+
+
+def map_dirs(lib):
+    """The names of the maps in the library."""
+    reg = _registry(lib)
+    if reg:
+        return set(reg['maps'])
+    n = _legacy_map_name(lib)
+    return {n} if n != 'base' else set()
+
+
+def map_set_for(lib, name):
+    """A specific map's map-set.json, read from its own folder."""
+    return map_set(map_unit(lib, name))
+
+
+def set_active(lib, name):
+    """Make `name` the map the library shows. Refused if it is not installed."""
+    lib = Path(lib)
+    name = str(name)
+    reg = _registry_for_write(lib)
+    if name not in map_dirs(lib):
+        raise Refused('map', f'The map {name!r} is not in this library.')
+    if reg is None:
+        return  # the legacy flat map is already active; do not point it at an empty namespaced folder
+    if reg['active'] == name:
+        return
+    if not reg['maps'][name].get('flat'):
+        check_map(map_unit(lib, name))
+    reg['active'] = name
+    _save_registry(lib, reg)
+
+
+def _move_map_files(src, dest, skip_atlas=True):
+    """Move a map unit's files from one map-unit root to another. The shared atlas stays where it is."""
+    for rel in map_files(src):
+        if skip_atlas and rel.startswith('library-data/'):
+            continue
+        s = Path(src) / rel
+        if not s.is_file():
+            continue
+        d = Path(dest) / rel
+        d.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(s, d)
+
+
+def _restore_map_files(source, target, files):
+    source, target = os.path.realpath(source), os.path.realpath(target)
+    source_prefix = source.rstrip(os.sep) + os.sep
+    target_prefix = target.rstrip(os.sep) + os.sep
+    stuck = []
+    for rel in files:
+        original = os.path.join(source, rel)
+        try:
+            src = os.path.realpath(original)
+            dest = os.path.realpath(os.path.join(target, rel))
+            if not src.startswith(source_prefix) or src == source:
+                stuck.append(original)
+                continue
+            if not dest.startswith(target_prefix) or dest == target:
+                stuck.append(original)
+                continue
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src, dest)
+        except OSError:
+            stuck.append(original)
+    return stuck
+
+
+def add_map(lib, name, src, label=None, source_files=None):
+    """Install one map's files (from an unpacked map unit `src`) into the library. It adds; it never removes a different map.
+    A new map becomes the active one; re-adding the same name upgrades it in place."""
+    lib = Path(lib)
+    name = str(name)
+    if name == 'base':
+        raise Refused('unpack', 'The name “base” is reserved for the map included with the library.')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}', name):
+        raise Refused('unpack', f'The map name {name!r} is not a safe folder name.')
+    if source_files is not None and (not isinstance(source_files, dict)
+            or any(not isinstance(file, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}', file)
+                   or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                   for file, digest in source_files.items())):
+        raise Refused('unpack', 'The map download record is invalid.')
+    src = Path(src)
+    check_map(src)
+    s = map_set(src)
+    if s and s.get('name') and s['name'] != name:
+        raise Refused('unpack', f'The map says it is {s["name"]!r}, not {name!r}.')
+    reg = _registry_for_write(lib)
+    if reg is None:
+        old = _legacy_map_name(lib)
+        reg = {'active': old if old != 'base' else 'base',
+               'maps': _own_map(lib, old)}
+    if reg['maps'].get(name, {}).get('flat'):
+        if not has_separate_map(lib):
+            set_active(lib, name)
+            return name  # the current pack already includes it
+        backup = lib / 'derived' / 'geo' / 'maps' / ('.backup-' + uuid.uuid4().hex)
+        swap_map(lib, src, backup)
+        shutil.rmtree(backup, ignore_errors=True)
+        return name  # repair of a legacy map installed separately
+    dest = lib / 'derived' / 'geo' / 'maps' / name
+    backup = lib / 'derived' / 'geo' / 'maps' / ('.backup-' + uuid.uuid4().hex)
+    is_new = name not in reg['maps']
+    swap_map(dest, src, backup)
+    try:
+        reg['maps'][name] = {'label': label or name, **({'source_files': source_files} if source_files else {})}
+        if is_new:
+            reg['active'] = name
+        _save_registry(lib, reg)
+    except OSError as e:
+        stuck = _restore_map_files(dest, src, map_files(dest))
+        stuck += _restore_map_files(backup, dest, map_files(backup))
+        raise Refused('activate', f'Lastbook could not save the map list ({type(e).__name__}).'
+                      + (f' Some map files remain here: {", ".join(stuck)}' if stuck else ''))
+    shutil.rmtree(backup, ignore_errors=True)
+    return name
+
+
+def migrate_flat(lib):
+    """Register a legacy flat map in place, preserving pack-manifest.tsv's paths."""
+    lib = Path(lib)
+    if _registry_for_write(lib) is not None:
+        return
+    name = _legacy_map_name(lib)
+    if not _own_map(lib, name):
+        return
+    _save_registry(lib, {'active': name, 'maps': _own_map(lib, name)})
+
+
+def remove_map(lib, name):
+    """Remove a separately installed map, retaining every other map and choosing one of them when needed."""
+    lib = Path(lib)
+    reg = _registry_for_write(lib)
+    if not isinstance(name, str) or name not in map_dirs(lib):
+        raise Refused('map', 'That map is not installed in this library.')
+    flat = reg is None or reg['maps'][name].get('flat')
+    if name == 'base' or (flat and not has_separate_map(lib)):
+        raise Refused('map', 'This map is included with the library. It cannot be removed separately.')
+    old = reg or {'active': name, 'maps': {name: {'label': name, 'flat': True}}}
+    new = {'active': old['active'], 'maps': {key: value for key, value in old['maps'].items() if key != name}}
+    if new['active'] == name:
+        new['active'] = next((key for key, value in new['maps'].items() if value.get('flat')), None) or next(iter(new['maps']), 'base')
+    unit = map_unit(lib, name)
+    removed = lib / 'derived' / 'geo' / 'maps' / ('.removed-' + uuid.uuid4().hex)
+    try:
+        pack_files = {rel for rel, _, _ in read_pack_manifest(lib / 'pack-manifest.tsv')}
+    except (OSError, ValueError):
+        pack_files = None
+    moved = []
+    try:
+        for rel in map_files(unit):
+            if flat and rel.startswith('library-data/') and (pack_files is None or rel in pack_files):
+                continue
+            destination = removed / rel
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(unit / rel, destination)
+            moved.append(rel)
+        _save_registry(lib, new)
+    except OSError as e:
+        stuck = _restore_map_files(removed, unit, reversed(moved))
+        raise Refused('map', f'Lastbook could not remove the map ({type(e).__name__}). Close anything using it, then try again.'
+                      + (f' Some map files remain here: {", ".join(stuck)}' if stuck else ''))
+    try:
+        if removed.exists():
+            shutil.rmtree(removed)
+    except OSError as e:
+        raise Refused('map', f'The map was removed from Lastbook, but its files could not be deleted from {removed} '
+                      f'({type(e).__name__}). Close anything using them, then delete that folder to free the space.')
+    return new['active']
+
+
+def has_separate_map(lib, *, pack_lists_map=None):
+    """Does the library hold a map set installed apart from its pack (a state map), rather than the pack's own (All's whole US)?
+    The pack's own set is named by pack.json's `map`, and its map-set.json is listed in pack-manifest.tsv with its other files,
+    so they are checked and fetched with the pack. Ownership never depends on map-set.json's contents being whole: a damaged one
+    of the pack's own then shows up as a damaged pack file.
+
+    Callers that have read the pack manifest can supply whether it lists map-set.json."""
+    lib = Path(lib)
+    d = map_set(lib)
+    if not d:
+        return False
+    try:
+        own = json.loads((lib / 'pack.json').read_text(encoding='utf-8')).get('map')
+        if pack_lists_map is None:
+            pack_lists_map = any(line.split('\t', 1)[0] == 'map-set.json'
+                                 for line in (lib / 'pack-manifest.tsv').read_text(encoding='utf-8').splitlines()[1:])
+    except (OSError, ValueError, AttributeError):
+        return True
+    return not (pack_lists_map and d.get('name') == own)
 
 
 def check_map(lib):
@@ -444,25 +860,41 @@ def map_files(lib):
 
 
 def map_bytes(lib):
-    """Space needed to keep the current detailed map during a content refresh."""
+    """Space needed to keep installed detailed maps during a content refresh."""
     total = 0
-    for rel in map_files(lib):
-        try:
-            total += (Path(lib) / rel).stat().st_size
-        except OSError:
-            continue
+    for name in map_dirs(lib) - {'base'}:
+        unit = map_unit(lib, name)
+        for rel in map_files(unit):
+            try:
+                total += (unit / rel).stat().st_size
+            except OSError:
+                continue
     return total
 
 
 def copy_map(old, new):
-    """Keep an installed map while refreshing the same library's content."""
+    """Keep separately installed maps while refreshing library content; the new pack retains its own flat map."""
     old, new = Path(old), Path(new)
-    for rel in map_files(new):
-        os.unlink(new / rel)
-    for rel in map_files(old):
-        destination = new / rel
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(old / rel, destination)
+    own = _legacy_map_name(new)
+    reg = {'active': own, 'maps': _own_map(new, own)}
+    previous = _registry_for_write(old) or {}
+    for name in sorted(map_dirs(old)):
+        if name in reg['maps'] or name == 'base':
+            continue  # the refreshed pack supplies this map; 'base' is always a pack's own, never a separate install
+        source = map_unit(old, name)
+        destination = new / 'derived' / 'geo' / 'maps' / name
+        for rel in map_files(source):
+            target = destination / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / rel, target)
+        old_entry = previous.get('maps', {}).get(name, {})
+        reg['maps'][name] = {'label': old_entry.get('label') or name,
+                             **({'source_files': old_entry['source_files']} if old_entry.get('source_files') else {})}
+    active = active_map(old)
+    if active in reg['maps']:
+        reg['active'] = active
+    if reg['maps']:
+        _save_registry(new, reg)
 
 
 def swap_map(lib, new, old_dir):
@@ -483,55 +915,37 @@ def swap_map(lib, new, old_dir):
             os.replace(new / rel, dest)
             moved_in.append(rel)
     except OSError as e:
-        for rel in moved_in:
-            os.replace(lib / rel, new / rel)
-        for rel in moved_out:
-            os.replace(old_dir / rel, lib / rel)
-        raise Refused('activate', f'Lastbook could not put the new map in place ({type(e).__name__}).')
+        stuck = _restore_map_files(lib, new, moved_in)
+        stuck += _restore_map_files(old_dir, lib, moved_out)
+        raise Refused('activate', f'Lastbook could not put the new map in place ({type(e).__name__}).'
+                      + (f' Some map files remain here: {", ".join(stuck)}' if stuck else ''))
 
 
-def replace_map_in(staged, new):
-    """A pack being installed with a state map: the map's files replace the pack's own map set inside the staged library."""
+def replace_map_in(staged, new, source_files=None):
+    """A pack being installed with another map: keep the pack's map and add the requested one."""
     staged, new = Path(staged), Path(new)
     check_map(new)
-    for rel in map_files(staged):
-        os.unlink(staged / rel)
-    for rel in map_files(new):
-        (staged / rel).parent.mkdir(parents=True, exist_ok=True)
-        os.replace(new / rel, staged / rel)
+    add_map(staged, map_set(new)['name'], new, source_files=source_files)
 
 
 def _apply_map(work, pend, d, target, note):
-    """A state map staged for the open library: swap its files in; if the library then does not check out, swap the old ones back."""
-    old_dir = Path(work) / 'map-old'
-    note['map_old'] = str(old_dir)
+    """Add a staged map to the open library; existing maps remain available."""
     if not d.get('switched'):
         try:
-            swap_map(target, d['new'], old_dir)
+            new = Path(d['new'])
+            name = map_set(new)
+            if name:
+                name = name.get('name')
+            if not name:
+                raise Refused('activate', 'The downloaded map has no name. Try downloading it again.')
+            add_map(target, name, new, source_files=d.get('map_source_files'))
         except Refused as e:
-            print('setup: map switch failed:', e.message, flush=True)
+            say('setup: map switch failed:', e.message)
             pend.unlink()
             note['error'] = e.message
             return (target if is_library(target) else None), note
         d['switched'] = True
         _write_json(pend, d)
-    try:
-        check_map(target)
-        ok = is_library(target)
-    except Refused:
-        ok = False
-    if not ok and old_dir.is_dir():
-        broken = Path(work) / 'map-failed'
-        shutil.rmtree(broken, ignore_errors=True)
-        for rel in map_files(target):
-            (broken / rel).parent.mkdir(parents=True, exist_ok=True)
-            os.replace(target / rel, broken / rel)
-        for root, _, files in os.walk(old_dir):
-            for f in files:
-                rel = Path(root, f).relative_to(old_dir)
-                (target / rel).parent.mkdir(parents=True, exist_ok=True)
-                os.replace(Path(root, f), target / rel)
-        note['error'] = 'The new map did not open, so Lastbook put the old one back.'
     return target if is_library(target) else None, note
 
 
@@ -548,7 +962,7 @@ def _pending_ok(d, work):
         return False
     target = Path(work).with_name(Path(work).name[:-len('.setup')])     # the library the work folder belongs to, whatever its name
     new = Path(work) / ('unpack-map' if d.get('kind') == 'map' else 'unpack') / DATA_NAME
-    if d.get('kind') not in (None, 'map') or _real(d['target']) != _real(target) or _real(d['new']) != _real(new):
+    if d.get('kind') not in (None, 'map', 'repair') or _real(d['target']) != _real(target) or _real(d['new']) != _real(new):
         return False
     old = d.get('old')
     if old is not None and not (isinstance(old, str) and _real(Path(old).parent) == _real(target.parent)
@@ -556,6 +970,12 @@ def _pending_ok(d, work):
         return False
     sha = d.get('model_sha256')
     if sha is not None and not (isinstance(sha, str) and re.fullmatch(r'[0-9a-f]{64}', sha)):
+        return False
+    source_files = d.get('map_source_files')
+    if source_files is not None and (d.get('kind') != 'map' or not isinstance(source_files, dict)
+            or any(not isinstance(file, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}', file)
+                   or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                   for file, digest in source_files.items())):
         return False
     mf = d.get('model_file')
     if mf is not None and not (isinstance(mf, str) and _real(Path(mf).parent) == _real(target / 'models')):
@@ -583,14 +1003,36 @@ def apply_pending(pend, work):
     note = {'target': str(target), 'old': None, 'model_file': d.get('model_file'), 'model_sha256': d.get('model_sha256')}
     if d.get('kind') == 'map':
         return _apply_map(work, pend, d, target, note)
+    repair = d.get('kind') == 'repair'
+    old = d.get('old')
+    if not d.get('switched') and old and Path(old).exists() and not Path(d['new']).exists() and is_library(target):
+        d['switched'] = True       # stopped after the new library went in, before this record said so: the switch is made,
+        _write_json(pend, d)       # and the old library stays where it was recorded, for opened() to keep
     if d.get('switched'):
         lib_ok = is_library(target)
     else:
+        if not target.exists() and old and Path(old).exists():     # stopped after the old library moved aside: put it back, then start over
+            try:
+                if Path(d['new']).is_dir() and (repair or is_library(old)):
+                    carry_over(d['new'], old)
+                os.replace(old, target)
+            except OSError as e:     # left for the next start to try again
+                note['error'] = f'Lastbook could not put the old library back ({type(e).__name__}). It is at {old}; rename it to {target.name} to use it again.'
+                return None, note
+        old = old_name(target) if target.exists() else None
+        if old:
+            d['old'] = str(old)
+            _write_json(pend, d)       # recorded before anything moves, so a stop part-way is found next start
         try:
-            old = switch(d['new'], target)
+            old = switch(d['new'], target, old, repair=repair)
         except Refused as e:
-            print('setup: switch failed:', e.message, flush=True)
-            pend.unlink()
+            say('setup: switch failed:', e.message)
+            d['attempts'] = d.get('attempts', 0) + 1
+            if d['attempts'] < SWITCH_ATTEMPTS and is_library(target):      # a file in use may be free at the next start: tried again then (only if nothing was left half done)
+                _write_json(pend, d)
+                note['again'] = True
+            else:
+                pend.unlink()
             note['error'] = e.message
             return (target if is_library(target) else None), note
         d['switched'], d['old'] = True, old and str(old)
